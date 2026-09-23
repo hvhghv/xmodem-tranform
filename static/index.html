@@ -1310,6 +1310,17 @@
           <option value="hardware">硬件 (RTS/CTS)</option>
         </select>
       </div>
+      <div class="checkline">
+        <input type="checkbox" id="auto-reconnect">
+        <label for="auto-reconnect" title="串口掉线后立即重新打开，适合需要抢时间窗口进入烧录模式的板子">
+          自动重连（掉线后立即重开串口）
+        </label>
+      </div>
+      <div class="field" id="auto-reconnect-delay-field" style="display:none">
+        <label>重连间隔 (毫秒)</label>
+        <input type="number" id="auto-reconnect-delay" value="100" min="0" max="10000"
+               title="越小越快抢到时间窗口，但会占用更多 CPU">
+      </div>
       <div class="row">
         <button id="btn-open">打开串口</button>
         <button class="secondary" id="btn-close" disabled>关闭</button>
@@ -1886,6 +1897,18 @@
     /** 行尾字符："cr" | "lf" | "crlf" | "none" */
     lineEnding: "cr",
     reconnectTimer: null,
+    /** 是否启用串口自动重连（掉线后立即重开） */
+    autoReconnect: false,
+    /** 自动重连间隔（毫秒） */
+    autoReconnectDelay: 100,
+    /** 自动重连定时器 */
+    autoReconnectTimer: null,
+    /** 最近一次打开串口用的配置，重连时复用 */
+    lastPortConfig: null,
+    /** 用户是否主动关闭了串口（主动关闭不触发自动重连） */
+    manualClose: false,
+    /** 自动重连尝试次数，用于日志节流 */
+    autoReconnectAttempts: 0,
   };
 
   // ---------- 工具：行尾与时间戳 ----------
@@ -3119,6 +3142,10 @@
       log("已连接到服务");
       updateButtons();
       send({ type: "list_ports" });
+      // 服务重连后串口会话已丢失，若启用了自动重连则重新打开
+      if (state.autoReconnect && !state.manualClose && state.lastPortConfig) {
+        scheduleAutoReconnect("服务已重连");
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -3192,6 +3219,13 @@
         setPortOpen(msg.open, msg.port);
         termWriteLine(`--- ${msg.message} ---`, "sys");
         log(msg.message);
+        if (msg.open) {
+          // 打开成功：结束重连循环
+          stopAutoReconnect();
+        } else {
+          // 串口掉线：若启用了自动重连，立即安排重开
+          scheduleAutoReconnect("串口已关闭");
+        }
         break;
 
       case "output": {
@@ -3228,8 +3262,17 @@
       }
 
       case "error":
-        termWriteLine(`[错误] ${msg.message}`, "err");
-        log(`错误: ${msg.message}`);
+        // 自动重连期间失败会高频重复，终端与日志都要节流，否则会瞬间刷屏
+        if (state.autoReconnect && !state.portOpen && !state.manualClose) {
+          noteReconnectAttempt(`打开失败：${msg.message}`);
+          if (state.autoReconnectAttempts <= 3) {
+            termWriteLine(`[错误] ${msg.message}`, "err");
+          }
+          scheduleAutoReconnect("打开失败，继续重试");
+        } else {
+          termWriteLine(`[错误] ${msg.message}`, "err");
+          log(`错误: ${msg.message}`);
+        }
         break;
 
       case "pong":
@@ -3342,13 +3385,92 @@
       log("请先选择串口");
       return;
     }
+    // 记住配置，供自动重连复用
+    state.lastPortConfig = cfg;
+    state.manualClose = false;
     log(`打开串口 ${cfg.port} @ ${cfg.baud_rate}`);
     send(Object.assign({ type: "open" }, cfg));
   };
 
   $("btn-close").onclick = () => {
+    // 主动关闭：停掉自动重连，避免刚关就被重开
+    state.manualClose = true;
+    stopAutoReconnect();
     log("关闭串口");
     send({ type: "close" });
+  };
+
+  // ---------- 串口自动重连 ----------
+  //
+  // 场景：部分板子上电后会短暂开放一个时间窗口（约 3 秒）等待接收数据，
+  // 超时则进入正常启动流程。若串口因设备复位而掉线，手动重开会错过窗口。
+  // 开启此选项后，串口一旦掉线就立刻按设定间隔重开，抢进时间窗口。
+
+  /** 停止自动重连定时器 */
+  function stopAutoReconnect() {
+    if (state.autoReconnectTimer) {
+      clearTimeout(state.autoReconnectTimer);
+      state.autoReconnectTimer = null;
+    }
+    state.autoReconnectAttempts = 0;
+  }
+
+  /** 安排一次自动重连（仅在启用且非主动关闭时生效） */
+  function scheduleAutoReconnect(reason) {
+    if (!state.autoReconnect) return;
+    if (state.manualClose) return;
+    if (!state.lastPortConfig) return;
+    if (state.autoReconnectTimer) return; // 已在等待中
+
+    const delay = state.autoReconnectDelay;
+    state.autoReconnectTimer = setTimeout(() => {
+      state.autoReconnectTimer = null;
+      if (!state.autoReconnect || state.manualClose) return;
+      if (state.portOpen) return; // 已经开好了
+      if (!state.connected) {
+        // 与服务的连接也断了，交由 WebSocket 重连处理，稍后重试
+        scheduleAutoReconnect("等待服务连接");
+        return;
+      }
+
+      state.autoReconnectAttempts += 1;
+      const cfg = state.lastPortConfig;
+      // 前几次记日志，之后节流，避免刷屏（间隔可低至 0ms）
+      if (state.autoReconnectAttempts <= 3 || state.autoReconnectAttempts % 20 === 0) {
+        log(`自动重连 #${state.autoReconnectAttempts}：${reason}，重开 ${cfg.port}`);
+      }
+      send(Object.assign({ type: "open" }, cfg));
+    }, delay);
+  }
+
+  /** 记录一次重连尝试并按需输出日志（节流） */
+  function noteReconnectAttempt(reason) {
+    state.autoReconnectAttempts += 1;
+    if (state.autoReconnectAttempts <= 3 || state.autoReconnectAttempts % 20 === 0) {
+      log(`自动重连 #${state.autoReconnectAttempts}：${reason}`);
+    }
+  }
+
+  $("auto-reconnect").onchange = () => {
+    state.autoReconnect = $("auto-reconnect").checked;
+    $("auto-reconnect-delay-field").style.display = state.autoReconnect ? "" : "none";
+    if (state.autoReconnect) {
+      state.manualClose = false;
+      log("已启用串口自动重连");
+      // 若当前串口是关的，立即尝试连上
+      if (!state.portOpen && state.lastPortConfig) {
+        scheduleAutoReconnect("启用后立即连接");
+      }
+    } else {
+      stopAutoReconnect();
+      log("已关闭串口自动重连");
+    }
+  };
+
+  $("auto-reconnect-delay").onchange = () => {
+    const v = parseInt($("auto-reconnect-delay").value, 10);
+    state.autoReconnectDelay = Number.isFinite(v) ? Math.min(10000, Math.max(0, v)) : 100;
+    $("auto-reconnect-delay").value = state.autoReconnectDelay;
   };
 
   // ---------- 文件发送 ----------
@@ -3737,6 +3859,15 @@
       savedCursor: () => savedCursor,
       altScreen: () => (altScreen ? altScreen.screen.map((l) => l.cells.map((c) => c.ch).join("")) : null),
       write: (s) => writeText(s),
+      /** 自动重连状态，便于自动化测试断言 */
+      autoReconnect: () => ({
+        enabled: state.autoReconnect,
+        delay: state.autoReconnectDelay,
+        attempts: state.autoReconnectAttempts,
+        pending: state.autoReconnectTimer !== null,
+        manualClose: state.manualClose,
+        lastConfig: state.lastPortConfig,
+      }),
     };
   }
 
