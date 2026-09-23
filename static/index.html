@@ -1909,6 +1909,12 @@
     manualClose: false,
     /** 自动重连尝试次数，用于日志节流 */
     autoReconnectAttempts: 0,
+    /** 连续「打开后立刻掉线」的次数，用于抖动检测 */
+    autoReconnectFlaps: 0,
+    /** 抖动退避后的下次重连间隔（0 表示未退避） */
+    autoReconnectBackoff: 0,
+    /** 串口打开成功的时刻，用于判断是否为「立刻掉线」 */
+    portOpenedAt: 0,
   };
 
   // ---------- 工具：行尾与时间戳 ----------
@@ -3220,10 +3226,19 @@
         termWriteLine(`--- ${msg.message} ---`, "sys");
         log(msg.message);
         if (msg.open) {
-          // 打开成功：结束重连循环
+          // 打开成功：结束重连循环，记录打开时刻用于抖动检测
+          state.portOpenedAt = Date.now();
           stopAutoReconnect();
         } else {
           // 串口掉线：若启用了自动重连，立即安排重开
+          if (state.autoReconnect && !state.manualClose) {
+            // 抖动检测：若上一次打开后很快（<2s）就掉线，说明这个端口
+            // 不稳定或被占用，反复重连只会无限循环。
+            const aliveMs = state.portOpenedAt ? Date.now() - state.portOpenedAt : Infinity;
+            if (aliveMs < 2000 && notePortFlap()) {
+              break; // 已放弃重连，不再调度
+            }
+          }
           scheduleAutoReconnect("串口已关闭");
         }
         break;
@@ -3388,6 +3403,8 @@
     // 记住配置，供自动重连复用
     state.lastPortConfig = cfg;
     state.manualClose = false;
+    // 用户手动打开视为重新开始，清掉抖动计数
+    resetAutoReconnectState();
     log(`打开串口 ${cfg.port} @ ${cfg.baud_rate}`);
     send(Object.assign({ type: "open" }, cfg));
   };
@@ -3395,7 +3412,7 @@
   $("btn-close").onclick = () => {
     // 主动关闭：停掉自动重连，避免刚关就被重开
     state.manualClose = true;
-    stopAutoReconnect();
+    resetAutoReconnectState();
     log("关闭串口");
     send({ type: "close" });
   };
@@ -3413,6 +3430,47 @@
       state.autoReconnectTimer = null;
     }
     state.autoReconnectAttempts = 0;
+    state.autoReconnectBackoff = 0;
+  }
+
+  /** 完全重置自动重连状态（用户重新打开串口或切换开关时调用） */
+  function resetAutoReconnectState() {
+    stopAutoReconnect();
+    state.autoReconnectFlaps = 0;
+    state.portOpenedAt = 0;
+  }
+
+  /**
+   * 记录一次「打开后立刻又掉线」的抖动。
+   *
+   * 某些端口会被其他程序抢占，或设备本身不稳定，表现为
+   * 「打开成功 → 立刻关闭」反复循环。若不加限制，自动重连会
+   * 以设定间隔无限重试，刷满日志并持续占用 CPU。
+   *
+   * 这里用指数退避 + 上限：抖动越多，间隔越长；超过上限就停手并提示用户。
+   *
+   * 返回 true 表示已放弃重连。
+   */
+  const MAX_FLAPS = 8;              // 连续抖动多少次后放弃
+  const MAX_BACKOFF = 5000;         // 退避上限（毫秒）
+
+  function notePortFlap() {
+    state.autoReconnectFlaps += 1;
+    if (state.autoReconnectFlaps >= MAX_FLAPS) {
+      state.autoReconnect = false;
+      $("auto-reconnect").checked = false;
+      $("auto-reconnect-delay-field").style.display = "none";
+      resetAutoReconnectState();
+      const msg = `串口反复掉线（连续 ${MAX_FLAPS} 次），已停止自动重连。` +
+        `请检查端口是否被其他程序占用，或设备是否稳定。`;
+      log(msg);
+      termWriteLine(`*** ${msg} ***`, "err");
+      return true;
+    }
+    // 指数退避：100ms → 200 → 400 → 800 → …（不超过上限）
+    const base = Math.max(1, state.autoReconnectDelay);
+    state.autoReconnectBackoff = Math.min(MAX_BACKOFF, base * Math.pow(2, state.autoReconnectFlaps - 1));
+    return false;
   }
 
   /** 安排一次自动重连（仅在启用且非主动关闭时生效） */
@@ -3422,7 +3480,10 @@
     if (!state.lastPortConfig) return;
     if (state.autoReconnectTimer) return; // 已在等待中
 
-    const delay = state.autoReconnectDelay;
+    // 抖动退避优先于用户设定的固定间隔
+    const delay = state.autoReconnectBackoff > 0
+      ? state.autoReconnectBackoff
+      : state.autoReconnectDelay;
     state.autoReconnectTimer = setTimeout(() => {
       state.autoReconnectTimer = null;
       if (!state.autoReconnect || state.manualClose) return;
@@ -3456,13 +3517,15 @@
     $("auto-reconnect-delay-field").style.display = state.autoReconnect ? "" : "none";
     if (state.autoReconnect) {
       state.manualClose = false;
+      // 重新启用视为重新开始，清掉抖动计数
+      resetAutoReconnectState();
       log("已启用串口自动重连");
       // 若当前串口是关的，立即尝试连上
       if (!state.portOpen && state.lastPortConfig) {
         scheduleAutoReconnect("启用后立即连接");
       }
     } else {
-      stopAutoReconnect();
+      resetAutoReconnectState();
       log("已关闭串口自动重连");
     }
   };
@@ -3938,6 +4001,8 @@
         enabled: state.autoReconnect,
         delay: state.autoReconnectDelay,
         attempts: state.autoReconnectAttempts,
+        flaps: state.autoReconnectFlaps,
+        backoff: state.autoReconnectBackoff,
         pending: state.autoReconnectTimer !== null,
         manualClose: state.manualClose,
         lastConfig: state.lastPortConfig,

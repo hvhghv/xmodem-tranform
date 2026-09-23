@@ -89,6 +89,23 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 捕获 panic：默认的 panic 信息会走 stderr，但若进程是被
+    // 异常终止（如 abort / 栈溢出）则不会有任何输出，难以排查。
+    // 这里显式记录 panic 位置，便于定位「进程凭空消失」的问题。
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "（无消息）".to_string());
+        eprintln!("[PANIC] {loc}: {msg}");
+    }));
+
     let args = Args::parse();
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
 
@@ -104,5 +121,23 @@ async fn main() -> anyhow::Result<()> {
     }
 
     println!("XMODEM 串口传输工具已启动，请访问 http://{addr}");
-    web::serve(addr).await
+    println!("提示：在终端里按 Ctrl+C 会直接结束本进程（不会取消正在进行的传输，");
+    println!("      取消传输请用界面上的「取消」按钮）。");
+
+    // 处理 Ctrl+C：显式优雅退出，避免用户误以为「进程凭空消失」。
+    // 同时打印明确提示，说明是收到了中断信号。
+    let result = tokio::select! {
+        r = web::serve(addr) => {
+            match &r {
+                Ok(()) => eprintln!("[FATAL] Web 服务意外正常退出"),
+                Err(e) => eprintln!("[FATAL] Web 服务异常退出: {e:#}"),
+            }
+            r
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("[EXIT] 收到 Ctrl+C 中断信号，正在退出...");
+            Ok(())
+        }
+    };
+    result
 }
