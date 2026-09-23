@@ -3578,6 +3578,13 @@
 
   /** 把按键事件映射为要发送的字节序列（仅终端模式使用） */
   function keyToBytes(e) {
+    // 粘贴快捷键交给 paste 事件处理，不要当成普通字符发送。
+    // Ctrl+V 在终端里默认不是控制字符，且浏览器会另行触发 paste，
+    // 若在这里返回 "v" 的字节就会多出一个 v。
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
+      return null;
+    }
+
     // 控制键优先：Ctrl+A..Ctrl+Z 映射为 0x01..0x1A
     if (e.ctrlKey && !e.altKey && !e.metaKey) {
       const k = e.key.toLowerCase();
@@ -3643,6 +3650,73 @@
   terminal.addEventListener("mousedown", () => {
     if (state.inputMode === "terminal") terminal.focus();
   });
+
+  // ---------- 粘贴 ----------
+  //
+  // 终端只监听 keydown，而粘贴不会逐字符产生 keydown，
+  // 因此必须单独处理 paste 事件，否则 Ctrl+V 完全无效。
+  //
+  // 处理要点：
+  // 1. 取纯文本（clipboardData.getData("text/plain")），忽略富文本/图片
+  // 2. 统一换行：Windows 剪贴板多为 \r\n，终端里应只发一次回车，
+  //    否则设备会收到 \r\n 导致多一个空行
+  // 3. 按行尾设置决定换行字节（用户选了 CRLF/LF/无 时以设置为准）
+  // 4. 二进制安全：用 TextEncoder 编码，中文等多字节字符不会损坏
+  // 5. 大段粘贴分片发送，避免一次塞入过多数据把设备输入缓冲打爆
+  const PASTE_CHUNK = 256;              // 每片字节数
+  const PASTE_CHUNK_DELAY = 15;         // 片间隔（毫秒）
+
+  /** 把剪贴板文本规范化为要发送的字节 */
+  function clipboardToBytes(text) {
+    // 先统一为 \n，再按当前行尾设置展开
+    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const ending = lineEndingBytes();
+    let out = "";
+    for (const ch of normalized) {
+      if (ch === "\n") {
+        // 行尾设为「无」时，粘贴的多行仍保留 \n（换行语义不能丢）
+        out += ending.length ? String.fromCharCode(...ending) : "\n";
+      } else {
+        out += ch;
+      }
+    }
+    return Array.from(new TextEncoder().encode(out));
+  }
+
+  terminal.addEventListener("paste", (e) => {
+    if (!state.portOpen || state.inputMode !== "terminal") return;
+    const text = e.clipboardData && e.clipboardData.getData("text/plain");
+    if (!text) return;
+    e.preventDefault();
+
+    const bytes = clipboardToBytes(text);
+    if (bytes.length === 0) return;
+
+    // 本地回显：与逐键输入保持一致（设备已回显时不应重复显示）
+    if (state.localEcho) {
+      for (const ch of text) {
+        if (ch === "\n") newLine();
+        else writeText(ch);
+      }
+      dirty = true;
+      scheduleFlush();
+    }
+
+    // 分片发送：整段一次性写入可能超出设备输入缓冲，
+    // 尤其在大段粘贴或低波特率下会被丢弃。
+    let offset = 0;
+    const sendChunk = () => {
+      if (!state.portOpen) return;
+      sendBytes(bytes.slice(offset, offset + PASTE_CHUNK));
+      offset += PASTE_CHUNK;
+      if (offset < bytes.length) {
+        setTimeout(sendChunk, PASTE_CHUNK_DELAY);
+      }
+    };
+    sendChunk();
+    log(`已粘贴 ${bytes.length} 字节`);
+  });
+
   terminal.addEventListener("focus", () => {
     terminal.classList.add("active");
     cursorFocused = true;
@@ -3868,6 +3942,8 @@
         manualClose: state.manualClose,
         lastConfig: state.lastPortConfig,
       }),
+      /** 粘贴文本 → 待发送字节（便于验证换行与编码处理） */
+      clipboardToBytes: (text) => clipboardToBytes(text),
     };
   }
 
