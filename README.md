@@ -674,12 +674,12 @@ XMODEM、导出等都不变），只做两件事：
 
 ### 发布
 
-推送 `v*` 标签（如 `v0.1.0`）会触发 `.github/workflows/release.yml`，
+推送 `v*` 标签（如 `v0.2.0`）会触发 `.github/workflows/release.yml`，
 构建全部平台、生成 `SHA256SUMS.txt` 并创建 GitHub Release：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 也可在 Actions 页面手动触发 Release workflow 并指定标签名。

@@ -1,6 +1,6 @@
 [package]
 name = "xmodem-tranform"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "XMODEM file transfer over serial port with a web-based GUI and serial terminal"
 
