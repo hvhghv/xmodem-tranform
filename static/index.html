@@ -1072,6 +1072,21 @@
     word-break: break-all;
     min-height: 120px;
     color: var(--term-text);
+    /* 显式给不透明背景：否则在浏览器窗口半透明（Windows 11 Mica/亚克力）
+       或主题变量异常时，桌面与其它窗口的内容会透出来。 */
+    background: var(--bg);
+    /* 选中文本时不要带出原生高亮以外的装饰 */
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* 选区高亮：用主题色，保证在各主题下都清晰可读 */
+  #terminal ::selection {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  #terminal::-moz-selection,
+  #terminal ::-moz-selection {
+    background: var(--accent);
+    color: var(--on-accent);
   }
   #terminal .sys { color: var(--muted); }
   #terminal .err { color: var(--error); }
