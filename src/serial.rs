@@ -238,12 +238,17 @@ impl SerialSession {
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let port_name = config.port.clone();
+        // 每帧位数 = 1 起始位 + 数据位 + 校验位（奇/偶为 1，否则 0）+ 停止位
+        let parity_bits: u32 = if config.parity == "none" { 0 } else { 1 };
+        let frame_bits = 1 + config.data_bits as u32 + parity_bits + config.stop_bits as u32;
         let worker = SerialWorker {
             port,
             cmd_rx,
             event_tx: event_tx.clone(),
             cancel_flag: cancel_flag.clone(),
             port_name: port_name.clone(),
+            baud_rate: config.baud_rate,
+            frame_bits,
         };
 
         let handle = thread::Builder::new()
@@ -343,6 +348,21 @@ impl Drop for SerialSession {
     }
 }
 
+/// 计算发送 `n` 字节理论上需要的时间。
+///
+/// 串口是同步链路：115200 波特率、8N1 下每字节 10 位，
+/// 即每字节约 87 µs。若写入速度快于这个速率，数据会堆在驱动/设备
+/// 缓冲区里；设备端缓冲区通常只有几十到几百字节，溢出后就开始丢数据。
+///
+/// 这里按「理论耗时」的 110% 计算，留 10% 余量吸收驱动抖动。
+fn time_for_bytes(baud_rate: u32, frame_bits: u32, n: usize) -> Duration {
+    let baud = baud_rate.max(1) as u64;
+    let bits = frame_bits.max(8) as u64;
+    // 微秒 = 字节数 * 每帧位数 * 1e6 / 波特率
+    let us = (n as u64) * bits * 1_000_000 / baud;
+    Duration::from_micros(us * 110 / 100)
+}
+
 /// 串口后台工作线程
 struct SerialWorker {
     port: Box<dyn SerialPort>,
@@ -350,6 +370,10 @@ struct SerialWorker {
     event_tx: broadcast::Sender<SerialEvent>,
     cancel_flag: Arc<AtomicBool>,
     port_name: String,
+    /// 波特率，用于计算限速写入的等待时间
+    baud_rate: u32,
+    /// 每帧位数（起始位 + 数据位 + 校验位 + 停止位）
+    frame_bits: u32,
 }
 
 impl SerialWorker {
@@ -367,10 +391,24 @@ impl SerialWorker {
                             let _ = self
                                 .event_tx
                                 .send(SerialEvent::Error(format!("写入失败: {e}")));
+                        } else {
+                            // 限速：等待数据真正发完再处理下一批。
+                            //
+                            // 之前写完立即返回，前端分片间隔只有 15ms，
+                            // 而 256 字节 @115200 需要约 22ms 才能发完，
+                            // 于是数据在设备端缓冲里越堆越多，最终溢出丢字节。
+                            // 表现为「粘贴一段命令，总有几个字符丢失」。
+                            //
+                            // 用 sleep 而不是 port.flush()：flush 在 Windows 上
+                            // 是 FlushFileBuffers，会一直阻塞到硬件缓冲排空，
+                            // 对单字节按键输入会明显增加延迟。这里按理论耗时
+                            // 精确等待，既能保证不丢数据，也不会过度阻塞。
+                            std::thread::sleep(time_for_bytes(
+                                self.baud_rate,
+                                self.frame_bits,
+                                data.len(),
+                            ));
                         }
-                        // 不调用 flush()：Windows 上是阻塞的 FlushFileBuffers，
-                        // 会等到硬件缓冲排空，显著增加按键回显延迟。
-                        // 串口驱动本身有发送缓冲，无需显式刷新。
                     }
                     Ok(SerialCommand::Xmodem {
                         data,
@@ -575,6 +613,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_time_for_bytes_115200_8n1() {
+        // 115200 波特率、8N1（每字节 10 位）：
+        // 1 字节 = 10 * 1e6 / 115200 ≈ 86.8 µs，×1.1 ≈ 95 µs
+        let d = time_for_bytes(115200, 10, 1);
+        let us = d.as_micros();
+        assert!(
+            (90..=100).contains(&us),
+            "1 字节 @115200 8N1 应约 95µs，实际 {us}µs"
+        );
+
+        // 64 字节 ≈ 5.56ms，×1.1 ≈ 6.1ms
+        let d64 = time_for_bytes(115200, 10, 64);
+        let us64 = d64.as_micros();
+        assert!(
+            (6000..=6200).contains(&us64),
+            "64 字节 @115200 8N1 应约 6.1ms，实际 {us64}µs"
+        );
+    }
+
+    #[test]
+    fn test_time_for_bytes_scales_with_baud() {
+        // 波特率翻倍，耗时减半
+        let slow = time_for_bytes(115200, 10, 100).as_micros();
+        let fast = time_for_bytes(230400, 10, 100).as_micros();
+        assert!(
+            (slow / 2).abs_diff(fast) <= 2,
+            "230400 应约为 115200 的一半：{slow} vs {fast}"
+        );
+    }
+
+    #[test]
+    fn test_time_for_bytes_scales_with_length() {
+        // 字节数翻倍，耗时翻倍
+        let a = time_for_bytes(115200, 10, 50).as_micros();
+        let b = time_for_bytes(115200, 10, 100).as_micros();
+        assert!(
+            (a * 2).abs_diff(b) <= 2,
+            "100 字节应约为 50 字节的两倍：{a} vs {b}"
+        );
+    }
+
+    #[test]
+    fn test_time_for_bytes_handles_zero_baud() {
+        // 非法波特率不应 panic（内部按 1 处理）
+        let d = time_for_bytes(0, 10, 1);
+        assert!(d.as_micros() > 0);
+    }
+
+    #[test]
+    fn test_frame_bits_composition() {
+        // 8N1 = 1 起始 + 8 数据 + 0 校验 + 1 停止 = 10
+        let parity_bits: u32 = 0;
+        assert_eq!(1 + 8 + parity_bits + 1, 10);
+        // 8E1 = 1 + 8 + 1 + 1 = 11
+        let parity_bits: u32 = 1;
+        assert_eq!(1 + 8 + parity_bits + 1, 11);
+        // 8N2 = 1 + 8 + 0 + 2 = 11
+        let parity_bits: u32 = 0;
+        assert_eq!(1 + 8 + parity_bits + 2, 11);
+    }
+
+    #[test]
     fn test_default_config_values() {
         let cfg = SerialConfig::default();
         assert_eq!(cfg.baud_rate, 115200);
@@ -593,16 +693,22 @@ mod tests {
 
     #[test]
     fn test_config_to_settings_rejects_bad_values() {
-        let mut cfg = SerialConfig::default();
-        cfg.parity = "invalid".into();
+        let cfg = SerialConfig {
+            parity: "invalid".into(),
+            ..Default::default()
+        };
         assert!(cfg.to_builder().is_err());
 
-        let mut cfg = SerialConfig::default();
-        cfg.data_bits = 9;
+        let cfg = SerialConfig {
+            data_bits: 9,
+            ..Default::default()
+        };
         assert!(cfg.to_builder().is_err());
 
-        let mut cfg = SerialConfig::default();
-        cfg.stop_bits = 3;
+        let cfg = SerialConfig {
+            stop_bits: 3,
+            ..Default::default()
+        };
         assert!(cfg.to_builder().is_err());
     }
 

@@ -3787,9 +3787,25 @@
   //    否则设备会收到 \r\n 导致多一个空行
   // 3. 按行尾设置决定换行字节（用户选了 CRLF/LF/无 时以设置为准）
   // 4. 二进制安全：用 TextEncoder 编码，中文等多字节字符不会损坏
-  // 5. 大段粘贴分片发送，避免一次塞入过多数据把设备输入缓冲打爆
-  const PASTE_CHUNK = 256;              // 每片字节数
-  const PASTE_CHUNK_DELAY = 15;         // 片间隔（毫秒）
+  // 5. 按波特率限速分片发送，避免打爆设备输入缓冲导致丢字节
+  const PASTE_CHUNK = 64;               // 每片字节数
+
+  /**
+   * 计算发送 n 字节在理论上需要的毫秒数。
+   *
+   * 串口是同步链路：115200 波特率、8N1 下每字节 10 位，
+   * 即每字节约 87 µs，64 字节约 5.6 ms。
+   * 前端分片间隔必须不小于这个值，否则数据会在设备缓冲里堆积溢出。
+   */
+  function txTimeMs(n) {
+    const baud = Math.max(1, parseInt($("baud").value, 10) || 115200);
+    const dataBits = parseInt($("data-bits").value, 10) || 8;
+    const parity = $("parity").value === "none" ? 0 : 1;
+    const stopBits = parseInt($("stop-bits").value, 10) || 1;
+    const frameBits = 1 + dataBits + parity + stopBits;
+    // 毫秒 = 字节数 * 每帧位数 * 1000 / 波特率
+    return (n * frameBits * 1000) / baud;
+  }
 
   /** 把剪贴板文本规范化为要发送的字节 */
   function clipboardToBytes(text) {
@@ -3845,15 +3861,23 @@
       scheduleFlush();
     }
 
-    // 分片发送：整段一次性写入可能超出设备输入缓冲，
-    // 尤其在大段粘贴或低波特率下会被丢弃。
+    // 分片发送：按波特率限速。
+    //
+    // 之前固定 15ms 间隔 + 256 字节分片是错的：
+    // 256 字节 @115200 需要约 22ms 才发得完，15ms 的间隔会让数据
+    // 在设备端缓冲里持续堆积，最终溢出丢字节（表现为「粘贴总漏几个字符」）。
+    //
+    // 现在改为：分片 64 字节，间隔 = 该片理论发送时间 × 1.5（留 50% 余量），
+    // 既保证设备来得及消费，又不会因为间隔过大而明显变慢。
     let offset = 0;
     const sendChunk = () => {
       if (!state.portOpen) return;
-      sendBytes(bytes.slice(offset, offset + PASTE_CHUNK));
+      const slice = bytes.slice(offset, offset + PASTE_CHUNK);
+      sendBytes(slice);
       offset += PASTE_CHUNK;
       if (offset < bytes.length) {
-        setTimeout(sendChunk, PASTE_CHUNK_DELAY);
+        const delay = Math.max(1, Math.ceil(txTimeMs(slice.length) * 1.5));
+        setTimeout(sendChunk, delay);
       }
     };
     sendChunk();
@@ -3879,6 +3903,8 @@
   // 这里提供自定义菜单，并保留「复制选中内容」等常用操作。
 
   const ctx = $("term-ctx");
+  /** 右键瞬间捕获的选中文本（DOM 每帧重建，选区会失效，必须提前保存） */
+  let ctxSelection = "";
 
   function openCtxMenu(x, y) {
     // 先显示再测量，避免菜单尺寸为 0 导致定位错误
@@ -3894,9 +3920,7 @@
     const canPaste = state.portOpen && state.inputMode === "terminal";
     $("ctx-paste").classList.toggle("disabled", !canPaste);
     $("ctx-send-enter").classList.toggle("disabled", !canPaste);
-    const sel = window.getSelection();
-    const hasSel = sel && sel.toString().length > 0;
-    $("ctx-copy").classList.toggle("disabled", !hasSel);
+    $("ctx-copy").classList.toggle("disabled", ctxSelection.length === 0);
   }
 
   function closeCtxMenu() {
@@ -3905,6 +3929,11 @@
 
   terminal.addEventListener("contextmenu", (e) => {
     e.preventDefault();          // 屏蔽浏览器原生菜单
+    // 必须在事件处理的最开始捕获选区：
+    // 终端 DOM 由 flushTerminal 每帧增量重建，稍后读取时选区已失效，
+    // 会导致「明明选中了内容，却复制成全部内容」。
+    const sel = window.getSelection();
+    ctxSelection = sel ? sel.toString() : "";
     if (state.inputMode === "terminal") terminal.focus();
     openCtxMenu(e.clientX, e.clientY);
   });
@@ -3944,20 +3973,17 @@
 
   $("ctx-copy").onclick = async () => {
     closeCtxMenu();
-    // 优先复制用户手动选中的文本；没有选区时复制整个终端内容。
-    // 注意：终端 DOM 每帧由 flushTerminal 增量重建，selectNodeContents
-    // 建立的选区会在重建后失效，因此「全选」不依赖 DOM 选区，
-    // 而是直接从行缓冲模型取文本。
-    const sel = window.getSelection();
-    const selected = sel ? sel.toString() : "";
-    const text = selected || screenText();
+    // 只复制右键时捕获的选中内容。
+    // 不要退化成「复制全部」—— 用户明确选了「复制选中内容」，
+    // 悄悄换成全部内容会造成误操作。
+    const text = ctxSelection;
     if (!text) {
-      log("没有可复制的内容");
+      log("没有选中的内容");
       return;
     }
     try {
       await navigator.clipboard.writeText(text);
-      log(`已复制 ${text.length} 个字符${selected ? "（选中内容）" : "（整个终端）"}`);
+      log(`已复制选中内容（${text.length} 个字符）`);
     } catch (e) {
       log(`复制失败: ${e.message}`);
     }
