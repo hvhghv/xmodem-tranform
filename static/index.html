@@ -864,6 +864,50 @@
   /* 整组禁用时，标题也弱化 */
   .dd-group.disabled .dd-group-title { opacity: .6; }
 
+  /* 终端右键菜单 */
+  .ctx-menu {
+    display: none;
+    position: fixed;
+    z-index: 200;
+    min-width: 190px;
+    padding: 4px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .ctx-menu.open { display: block; }
+  .ctx-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 6px 10px;
+    border-radius: 4px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .ctx-item:hover { background: var(--panel-2); }
+  .ctx-item.disabled {
+    color: var(--muted);
+    cursor: not-allowed;
+    opacity: .55;
+  }
+  .ctx-item.disabled:hover { background: transparent; }
+  .ctx-item .ctx-key {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .ctx-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border);
+  }
+
   main {
     flex: 1;
     display: flex;
@@ -1480,6 +1524,24 @@
     </div>
 
     <div id="terminal" tabindex="0"></div>
+
+    <!-- 终端右键菜单：浏览器原生菜单在 div 上没有「粘贴」，这里自定义 -->
+    <div class="ctx-menu" id="term-ctx">
+      <div class="ctx-item" id="ctx-paste">
+        <span>粘贴</span><span class="ctx-key">Ctrl+V</span>
+      </div>
+      <div class="ctx-item" id="ctx-copy">
+        <span>复制选中内容</span><span class="ctx-key">Ctrl+C</span>
+      </div>
+      <div class="ctx-sep"></div>
+      <div class="ctx-item" id="ctx-send-enter">
+        <span>粘贴并回车</span>
+      </div>
+      <div class="ctx-sep"></div>
+      <div class="ctx-item" id="ctx-clear">清屏</div>
+      <div class="ctx-item" id="ctx-select-all">复制全部内容</div>
+      <div class="ctx-item" id="ctx-focus">聚焦终端</div>
+    </div>
 
     <!-- 终端模式：逐键即时发送 -->
     <div class="term-input" id="pane-terminal">
@@ -3751,8 +3813,25 @@
     const text = e.clipboardData && e.clipboardData.getData("text/plain");
     if (!text) return;
     e.preventDefault();
+    pasteText(text);
+  });
 
-    const bytes = clipboardToBytes(text);
+  /**
+   * 把一段文本作为「粘贴」发往串口。
+   *
+   * 抽成独立函数，供 paste 事件与右键菜单共用，
+   * 保证两条路径的换行归一、分片节奏完全一致。
+   */
+  function pasteText(text, appendEnter = false) {
+    if (!state.portOpen) {
+      log("串口未打开，无法粘贴");
+      return;
+    }
+    let bytes = clipboardToBytes(text);
+    if (appendEnter) {
+      const ending = lineEndingBytes();
+      bytes = bytes.concat(ending.length ? ending : [0x0D]);
+    }
     if (bytes.length === 0) return;
 
     // 本地回显：与逐键输入保持一致（设备已回显时不应重复显示）
@@ -3761,6 +3840,7 @@
         if (ch === "\n") newLine();
         else writeText(ch);
       }
+      if (appendEnter) newLine();
       dirty = true;
       scheduleFlush();
     }
@@ -3777,8 +3857,148 @@
       }
     };
     sendChunk();
-    log(`已粘贴 ${bytes.length} 字节`);
+    log(`已粘贴 ${bytes.length} 字节${appendEnter ? "（含回车）" : ""}`);
+  }
+
+  /** 读取系统剪贴板文本（需在用户手势内调用） */
+  async function readClipboardText() {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        return await navigator.clipboard.readText();
+      }
+    } catch (e) {
+      // 权限被拒或非安全上下文（http 且非 localhost）时回退
+    }
+    return null;
+  }
+
+  // ---------- 终端右键菜单 ----------
+  //
+  // 终端是 div，浏览器原生右键菜单里没有「粘贴」项
+  // （只有 input/textarea 等可编辑元素才有）。
+  // 这里提供自定义菜单，并保留「复制选中内容」等常用操作。
+
+  const ctx = $("term-ctx");
+
+  function openCtxMenu(x, y) {
+    // 先显示再测量，避免菜单尺寸为 0 导致定位错误
+    ctx.classList.add("open");
+    const rect = ctx.getBoundingClientRect();
+    // 靠近右/下边缘时向内收，防止菜单被裁掉
+    const left = Math.min(x, window.innerWidth - rect.width - 8);
+    const top = Math.min(y, window.innerHeight - rect.height - 8);
+    ctx.style.left = Math.max(4, left) + "px";
+    ctx.style.top = Math.max(4, top) + "px";
+
+    // 按可用性置灰：串口未打开时禁止粘贴类操作
+    const canPaste = state.portOpen && state.inputMode === "terminal";
+    $("ctx-paste").classList.toggle("disabled", !canPaste);
+    $("ctx-send-enter").classList.toggle("disabled", !canPaste);
+    const sel = window.getSelection();
+    const hasSel = sel && sel.toString().length > 0;
+    $("ctx-copy").classList.toggle("disabled", !hasSel);
+  }
+
+  function closeCtxMenu() {
+    ctx.classList.remove("open");
+  }
+
+  terminal.addEventListener("contextmenu", (e) => {
+    e.preventDefault();          // 屏蔽浏览器原生菜单
+    if (state.inputMode === "terminal") terminal.focus();
+    openCtxMenu(e.clientX, e.clientY);
   });
+
+  // 点击其它位置 / 滚动 / 按 Esc / 窗口尺寸变化时关闭
+  document.addEventListener("mousedown", (e) => {
+    if (!ctx.contains(e.target)) closeCtxMenu();
+  });
+  document.addEventListener("scroll", closeCtxMenu, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeCtxMenu();
+  });
+  window.addEventListener("resize", closeCtxMenu);
+  window.addEventListener("blur", closeCtxMenu);
+
+  $("ctx-paste").onclick = async () => {
+    closeCtxMenu();
+    if (!state.portOpen) return;
+    const text = await readClipboardText();
+    if (text === null) {
+      log("无法读取剪贴板：请允许浏览器访问剪贴板，或改用 Ctrl+V");
+      return;
+    }
+    pasteText(text);
+  };
+
+  $("ctx-send-enter").onclick = async () => {
+    closeCtxMenu();
+    if (!state.portOpen) return;
+    const text = await readClipboardText();
+    if (text === null) {
+      log("无法读取剪贴板：请允许浏览器访问剪贴板，或改用 Ctrl+V");
+      return;
+    }
+    pasteText(text, true);
+  };
+
+  $("ctx-copy").onclick = async () => {
+    closeCtxMenu();
+    // 优先复制用户手动选中的文本；没有选区时复制整个终端内容。
+    // 注意：终端 DOM 每帧由 flushTerminal 增量重建，selectNodeContents
+    // 建立的选区会在重建后失效，因此「全选」不依赖 DOM 选区，
+    // 而是直接从行缓冲模型取文本。
+    const sel = window.getSelection();
+    const selected = sel ? sel.toString() : "";
+    const text = selected || screenText();
+    if (!text) {
+      log("没有可复制的内容");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      log(`已复制 ${text.length} 个字符${selected ? "（选中内容）" : "（整个终端）"}`);
+    } catch (e) {
+      log(`复制失败: ${e.message}`);
+    }
+  };
+
+  $("ctx-clear").onclick = () => {
+    closeCtxMenu();
+    clearScreen();
+    dirty = true;
+    scheduleFlush();
+  };
+
+  // 终端 DOM 会被增量重建，浏览器选区无法稳定保持，
+  // 因此「全选」直接把整屏文本写入剪贴板更实用。
+  $("ctx-select-all").onclick = async () => {
+    closeCtxMenu();
+    const text = screenText();
+    if (!text) {
+      log("终端没有内容");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      log(`已复制整个终端内容（${text.length} 个字符）`);
+    } catch (e) {
+      log(`复制失败: ${e.message}`);
+    }
+  };
+
+  $("ctx-focus").onclick = () => {
+    closeCtxMenu();
+    terminal.focus();
+  };
+
+  /** 从行缓冲模型取出整屏纯文本（不依赖 DOM 选区） */
+  function screenText() {
+    const lines = screen.map((l) => l.cells.map((c) => c.ch).join("").replace(/\s+$/, ""));
+    // 去掉末尾连续空行，避免复制出一堆空白
+    while (lines.length && lines[lines.length - 1] === "") lines.pop();
+    return lines.join("\n");
+  }
 
   terminal.addEventListener("focus", () => {
     terminal.classList.add("active");
