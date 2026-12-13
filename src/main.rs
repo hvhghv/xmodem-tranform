@@ -7,7 +7,7 @@
 //!
 //! 用法：
 //! ```text
-//! xmodem-tranform [--port 8080] [--host 127.0.0.1] [--no-open]
+//! xmodem-tranform [--port 15646] [--host 127.0.0.1] [--no-open]
 //! ```
 
 mod protocol;
@@ -29,7 +29,7 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let mut host = "127.0.0.1".to_string();
-        let mut port = 8080u16;
+        let mut port = 15646u16;
         let mut open_browser = true;
 
         let mut iter = std::env::args().skip(1);
@@ -74,7 +74,7 @@ fn print_help() {
          用法: xmodem-tranform [选项]\n\n\
          选项:\n\
            -H, --host <HOST>  监听地址 (默认 127.0.0.1)\n\
-           -p, --port <PORT>  监听端口 (默认 8080)\n\
+           -p, --port <PORT>  监听端口 (默认 15646)\n\
                --no-open      启动后不自动打开浏览器\n\
            -h, --help         显示帮助"
     );
